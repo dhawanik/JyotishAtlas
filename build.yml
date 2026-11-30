@@ -1,0 +1,157 @@
+name: Build Android APK and Windows EXE
+
+# Runs automatically whenever you upload files to the main branch, or press "Run workflow".
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Build debug APK
+        run: |
+          set -e
+          mkdir -p mobile/www
+          cp index.html manifest.json icon.svg mobile/www/
+          cd mobile
+          cat > package.json <<'JYEOF'
+          {
+            "name": "jyotish-atlas-mobile",
+            "version": "2.0.0",
+            "private": true,
+            "dependencies": {
+              "@capacitor/android": "^6.0.0",
+              "@capacitor/cli": "^6.0.0",
+              "@capacitor/core": "^6.0.0",
+              "@capacitor/filesystem": "^6.0.0",
+              "@capacitor/share": "^6.0.0"
+            }
+          }
+          JYEOF
+          cat > capacitor.config.json <<'JYEOF'
+          {
+            "appId": "app.jyotish.atlas",
+            "appName": "Jyotish Atlas",
+            "webDir": "www",
+            "server": {"androidScheme": "https"},
+            "plugins": {"CapacitorHttp": {"enabled": true}}
+          }
+          JYEOF
+          npm install
+          npx cap add android
+          npx cap sync android
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk ../../JyotishAtlas.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: JyotishAtlas.apk
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Build Windows exe
+        run: |
+          set -e
+          mkdir -p desktop/www
+          cp index.html manifest.json icon.svg desktop/www/
+          cd desktop
+          cat > package.json <<'JYEOF'
+          {
+            "name": "jyotish-atlas",
+            "version": "2.0.0",
+            "description": "Jyotish Atlas - Vedic astrology workbench",
+            "author": "Jyotish Atlas",
+            "main": "main.js",
+            "devDependencies": {"electron": "^31.0.0", "electron-builder": "^24.13.3"},
+            "build": {
+              "appId": "app.jyotish.atlas",
+              "productName": "Jyotish Atlas",
+              "files": ["main.js", "preload.js", "www/**/*"],
+              "win": {"target": ["portable", "nsis"]},
+              "nsis": {"oneClick": false, "perMachine": false, "allowToChangeInstallationDirectory": true}
+            }
+          }
+          JYEOF
+          cat > main.js <<'JYEOF'
+          const {app,BrowserWindow,ipcMain,dialog,Menu,shell}=require('electron');
+          const path=require('path'),fs=require('fs');
+          function dataDir(){
+            const base=process.env.PORTABLE_EXECUTABLE_DIR||path.dirname(process.execPath);
+            const d=path.join(base,'JyotishData');
+            try{fs.mkdirSync(d,{recursive:true});fs.accessSync(d,fs.constants.W_OK);return d}
+            catch(e){const u=path.join(app.getPath('userData'),'JyotishData');fs.mkdirSync(u,{recursive:true});return u}
+          }
+          const DIR=()=>dataDir(),FILE=()=>path.join(DIR(),'state.json');
+          ipcMain.handle('load',()=>{try{return fs.readFileSync(FILE(),'utf8')}catch(e){try{return fs.readFileSync(FILE()+'.bak','utf8')}catch(e2){return null}}});
+          ipcMain.handle('save',(_e,s)=>{const f=FILE(),t=f+'.tmp';fs.writeFileSync(t,s);try{if(fs.existsSync(f))fs.copyFileSync(f,f+'.bak')}catch(e){}fs.renameSync(t,f);return true});
+          ipcMain.handle('dataPath',()=>DIR());
+          ipcMain.handle('saveFiles',async(_e,files)=>{
+            const r=await dialog.showOpenDialog({title:'Choose a folder for the exported files',defaultPath:app.getPath('documents'),properties:['openDirectory','createDirectory']});
+            if(r.canceled||!r.filePaths[0])throw new Error('cancelled');
+            const dir=r.filePaths[0];for(const f of files)fs.writeFileSync(path.join(dir,f.name.replace(/[\\/:*?"<>|]/g,'_')),f.text,'utf8');
+            return{dir}});
+          function createWindow(){
+            const w=new BrowserWindow({width:480,height:900,minWidth:360,minHeight:600,backgroundColor:'#0a0e1c',autoHideMenuBar:true,title:'Jyotish Atlas',
+              webPreferences:{preload:path.join(__dirname,'preload.js'),contextIsolation:true,nodeIntegration:false,webSecurity:false}});
+            Menu.setApplicationMenu(null);
+            w.loadFile(path.join(__dirname,'www','index.html'));
+            w.webContents.setWindowOpenHandler(({url})=>{shell.openExternal(url);return{action:'deny'}});
+          }
+          app.whenReady().then(createWindow);
+          app.on('window-all-closed',()=>app.quit());
+          JYEOF
+          cat > preload.js <<'JYEOF'
+          const {contextBridge,ipcRenderer}=require('electron');
+          contextBridge.exposeInMainWorld('native',{
+            load:()=>ipcRenderer.invoke('load'),
+            save:s=>ipcRenderer.invoke('save',s),
+            dataPath:()=>ipcRenderer.invoke('dataPath'),
+            saveFiles:f=>ipcRenderer.invoke('saveFiles',f)
+          });
+          JYEOF
+          npm install
+          npx electron-builder --win --publish never
+          mkdir -p ../out
+          cp dist/*.exe ../out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: out/*.exe
+
+  release:
+    needs: [android, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Latest build
+          body: Download JyotishAtlas.apk for Android and the .exe files for Windows.
+          files: out/*
